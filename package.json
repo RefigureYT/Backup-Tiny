@@ -1,0 +1,24 @@
+{
+  "name": "backup-tiny",
+  "version": "1.0.0",
+  "description": "Script de backup automático do ERP Tiny para garantir a segurança dos dados da Jaú Pesca. Executado em servidor dedicado, realiza duas cópias diárias — manhã e noite — assegurando a recuperação rápida e confiável em caso de falhas ou perda total de informações.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RefigureYT/Backup-Tiny.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/RefigureYT/Backup-Tiny/issues"
+  },
+  "homepage": "https://github.com/RefigureYT/Backup-Tiny#readme",
+  "dependencies": {
+    "puppeteer": "^24.18.0",
+    "xlsx": "^0.18.5"
+  }
+}
