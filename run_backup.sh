@@ -87,6 +87,79 @@ if [ -n "$ALL_PASTAS" ]; then
 fi
 
 echo "Organização da rede concluída."
+
+# --- Etapa 4: Localizar planilhas de backup e enviar para o servidor ---
+echo -e "\n>>> ETAPA 4: Localizando planilhas de backup para envio ao servidor\n"
+
+# Formato da pasta do dia: DD.MM.AAAA (ex.: 10.12.2025)
+DATA_HOJE_DIR="$(date +'%d.%m.%Y')"
+BACKUP_HOJE_DIR="${DESTINO_REDE_BASE}/${DATA_HOJE_DIR}"
+
+# Config do endpoint
+IMPORT_URL_BASE="http://192.168.15.121:9774/importar-produtos"
+CHUNK_SIZE="1000"
+CONTENT_TYPE="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+if [ -d "$BACKUP_HOJE_DIR" ]; then
+    echo "Diretório de backup de hoje: $BACKUP_HOJE_DIR"
+    echo
+
+    # =========================================================
+    # 1) PRODUTOS
+    # =========================================================
+    PLANILHA_PRODUTOS=$(find "$BACKUP_HOJE_DIR" \
+        -type f \
+        -name 'Produtos Geral (Backup).xlsx' \
+        -printf '%T@ %p\n' \
+        | sort -n \
+        | tail -1 \
+        | cut -d' ' -f2-)
+
+    if [ -z "$PLANILHA_PRODUTOS" ]; then
+        echo "AVISO: Nenhuma planilha 'Produtos Geral (Backup).xlsx' encontrada em '$BACKUP_HOJE_DIR'. Pulando envio de PRODUTOS."
+    else
+        echo "Planilha de PRODUTOS encontrada:"
+        echo "  $PLANILHA_PRODUTOS"
+        echo "Enviando PRODUTOS para o servidor de importação..."
+
+        curl -X POST "${IMPORT_URL_BASE}?chunkSize=${CHUNK_SIZE}" \
+          -H "Content-Type: ${CONTENT_TYPE}" \
+          --data-binary "@${PLANILHA_PRODUTOS}"
+
+        echo "✅ Envio de PRODUTOS concluído."
+        echo
+    fi
+
+    # =========================================================
+    # 2) COMPOSIÇÃO (KITS)
+    # =========================================================
+    PLANILHA_COMPOSICAO=$(find "$BACKUP_HOJE_DIR" \
+        -type f \
+        -name 'Composicao Geral (Backup).xlsx' \
+        -printf '%T@ %p\n' \
+        | sort -n \
+        | tail -1 \
+        | cut -d' ' -f2-)
+
+    if [ -z "$PLANILHA_COMPOSICAO" ]; then
+        echo "AVISO: Nenhuma planilha 'Composicao Geral (Backup).xlsx' encontrada em '$BACKUP_HOJE_DIR'. Pulando envio de COMPOSICAO."
+    else
+        echo "Planilha de COMPOSICAO encontrada:"
+        echo "  $PLANILHA_COMPOSICAO"
+        echo "Enviando COMPOSICAO para o servidor de importação..."
+
+        curl -X POST "${IMPORT_URL_BASE}?chunkSize=${CHUNK_SIZE}&tipo=COMPOSICAO" \
+          -H "Content-Type: ${CONTENT_TYPE}" \
+          --data-binary "@${PLANILHA_COMPOSICAO}"
+
+        echo "✅ Envio de COMPOSICAO concluído."
+        echo
+    fi
+
+else
+    echo "AVISO: Diretório de backup de hoje '$BACKUP_HOJE_DIR' não existe. Pulando envio das planilhas."
+fi
+
 echo "========================================================"
 echo "✅ Processo completo!"
 echo "========================================================"
