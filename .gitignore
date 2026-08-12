@@ -6,3 +6,5 @@ diagnosticos/
 .run_backup.lock
 Backup/
 backup.log
+exemplo/
+tests/
