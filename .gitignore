@@ -2,5 +2,7 @@ node_modules/
 trabalho/
 creds.json
 erro_screenshot.png
+diagnosticos/
+.run_backup.lock
 Backup/
 backup.log

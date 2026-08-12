@@ -120,6 +120,40 @@ Para que o servidor tenha acesso permanente à pasta de rede, edite o arquivo `/
 
 ---
 
+### 6. Modo do navegador
+
+Por compatibilidade com o fluxo original validado manualmente, o navegador abre
+**visível** por padrão (`BACKUP_TINY_HEADLESS=false`). Em um servidor sem
+interface gráfica, o `run_backup.sh` mantém esse modo usando um display virtual
+e exige que o pacote `xvfb` — que fornece o comando `xvfb-run` — esteja
+instalado:
+
+```bash
+sudo apt-get update && sudo apt-get install -y xvfb
+```
+
+Como alternativa, o Chromium pode rodar sem janela. Defina a variável no
+ambiente que inicia o backup. Para um processo já cadastrado no PM2:
+
+```bash
+BACKUP_TINY_HEADLESS=true pm2 restart backup-tiny --update-env
+pm2 save
+```
+
+Para um agendamento no `cron`, coloque a variável antes do comando do backup:
+
+```cron
+0 6,18 * * * BACKUP_TINY_HEADLESS=true /caminho/absoluto/run_backup.sh >> /caminho/absoluto/backup.log 2>&1
+```
+
+Para voltar ao modo visível no PM2, reinicie com
+`BACKUP_TINY_HEADLESS=false pm2 restart backup-tiny --update-env` e execute
+`pm2 save`. No cron, remova a atribuição ou use
+`BACKUP_TINY_HEADLESS=false`. O log registra o modo escolhido; a variável não
+contém credenciais.
+
+---
+
 ## 🚀 Execução Manual
 
 Para testar o processo a qualquer momento, navegue até a pasta do projeto e execute o script orquestrador:
