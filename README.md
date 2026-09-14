@@ -5,8 +5,9 @@
 Este projeto consiste em um robô de automação para realizar backups de dados críticos do **Tiny ERP**. O sistema foi desenvolvido para garantir a segurança e a integridade das informações da **Jaú Pesca**, executando cópias de segurança de forma periódica e organizada.
 
 O robô é composto por dois scripts principais:
-1.  `app.js`: Um script Node.js que utiliza a biblioteca **Puppeteer** para navegar no sistema Tiny ERP, extrair, processar e organizar localmente os relatórios de **Produtos** e **Composição de Kits**.
-2.  `run_backup.sh`: Um script Shell (Bash) que atua como orquestrador. Ele executa o `app.js`, move os backups gerados para um compartilhamento de rede seguro e realiza a manutenção e o arquivamento dos backups antigos.
+
+1. `app.js`: usa **Puppeteer** para entrar no Tiny ERP, baixar e consolidar Produtos, Composição de Kits e Fabricados.
+2. `run_backup.sh`: orquestra as empresas, gera a auditoria, sincroniza os arquivos com o compartilhamento de rede e arquiva backups antigos.
 
 O sistema é projetado para rodar em um servidor Linux dedicado e ser agendado para execução automática, garantindo backups consistentes sem intervenção manual.
 
@@ -14,9 +15,11 @@ O sistema é projetado para rodar em um servidor Linux dedicado e ser agendado p
 
 ## ✨ Funcionalidades Principais
 
--   **Extração Automatizada:** Faz login no Tiny ERP e baixa sistematicamente todas as planilhas de produtos e composição de kits.
+-   **Extração Multiempresa:** Processa a empresa master primeiro e depois as demais empresas definidas no `.env`.
+-   **Downloads Seletivos:** Empresas em `ONLY_PRODUCT` baixam somente Produtos para reduzir o tempo da execução.
 -   **Processamento de Dados:** Converte arquivos `.xls` para `.xlsx` e consolida múltiplas planilhas em arquivos mestres.
--   **Estrutura de Pastas Inteligente:** Organiza os backups em uma hierarquia clara na rede: `ANO/MÊS/DIA/(MANHÃ ou TARDE)`.
+-   **Auditoria de Produtos:** Gera um relatório compacto de divergências entre a empresa master e as empresas auditadas.
+-   **Estrutura de Pastas Inteligente:** Organiza os backups por data, período e empresa.
 -   **Arquivamento Automático:** Move backups de meses e anos anteriores para pastas de arquivo, mantendo o diretório principal sempre limpo e organizado.
 -   **Limpeza de Recursos:** Apaga os arquivos temporários do servidor local após a transferência bem-sucedida para a rede, otimizando o espaço em disco.
 -   **Agendamento:** Configurado para rodar duas vezes ao dia (6h e 18h) via **Cron**, garantindo cópias de segurança atualizadas.
@@ -60,15 +63,90 @@ npm install
 
 ### 3. Configurar Credenciais
 
-O script `app.js` foi refatorado para usar um arquivo `creds.json`. Crie este arquivo na raiz do projeto com o seguinte conteúdo, substituindo pelos dados de acesso corretos:
+O script usa as credenciais e a configuração multiempresa do arquivo `.env`, que não é versionado. Copie o modelo e preencha os dados de acesso:
 
-**creds.json**
-```json
-{
-  "usuario_tiny": "seu_usuario_de_backup@empresa.com",
-  "senha_tiny": "SuaSenhaSuperSecreta"
-}
+```bash
+cp .env.example .env
 ```
+
+As variáveis disponíveis estão documentadas em [.env.example](.env.example):
+
+| Variável | Finalidade |
+| --- | --- |
+| `EMPRESAS` | Lista de empresas que participam do backup, separadas por vírgula. |
+| `EMPRESA_MASTER` | Empresa executada primeiro, sempre com backup completo e usada na importação no banco. |
+| `MULTIEMPRESA` | `true` para uma senha compartilhada; `false` para senhas por empresa. |
+| `USUARIO_<EMPRESA>` | Usuário do Tiny de cada empresa. |
+| `SENHA_MULTIEMPRESA` | Senha usada quando `MULTIEMPRESA=true`. |
+| `SENHA_<EMPRESA>` | Senha individual usada quando `MULTIEMPRESA=false`. |
+| `AUDITORIA` | Empresas incluídas na comparação da auditoria. A master deve estar na lista. |
+| `ONLY_PRODUCT` | Empresas que baixarão somente Produtos. A master continua completa. |
+
+Ao executar `./run_backup.sh`, a empresa master é processada primeiro. Cada
+backup é salvo como `Backup 1 (MANHÃ) [EMPRESA]` ou `Backup 2 (TARDE) [EMPRESA]`.
+
+### Execução, auditoria e depuração
+
+O fluxo normal baixa todas as empresas, gera a auditoria e exporta o resultado:
+
+```bash
+./run_backup.sh
+```
+
+Use `--no-export` para executar os downloads e a auditoria, mas manter os
+arquivos localmente em `Backup/`:
+
+```bash
+./run_backup.sh --no-export
+```
+
+Use `--audit` para pular os downloads, criar novamente a auditoria com o que
+já existe em `Backup/` e exportar o resultado. Se `Backup/` estiver vazio ou
+se faltar uma empresa configurada em `AUDITORIA`, a execução é interrompida:
+
+```bash
+./run_backup.sh --audit
+```
+
+Combine `--audit` e `--no-export` para gerar somente o relatório local:
+
+```bash
+./run_backup.sh --audit --no-export
+```
+
+Use `--export` para pular downloads e auditoria, exportando apenas o conteúdo
+existente em `Backup/`. `--only-export` permanece como alias compatível:
+
+```bash
+./run_backup.sh --export
+```
+
+O relatório é salvo como `Auditoria de Produtos Manhã.xlsx` ou `Auditoria de
+Produtos Tarde.xlsx` na pasta do dia. Ele não replica todas as planilhas de
+Produtos: contém somente achados, em abas de resumo, SKU/nome vazios,
+duplicidades, produtos faltando ou extras, nomes divergentes e estoque
+negativo. Cada linha informa a empresa, SKU, ID, origem e número da linha.
+
+Se uma execução falhar, use `--restore-by EMPRESA` para iniciar pela empresa
+que falhou, sem repetir as anteriores. O diretório `trabalho` é preservado
+nessa primeira empresa e as páginas já baixadas são ignoradas automaticamente:
+
+```bash
+./run_backup.sh --restore-by AT
+```
+
+Para retomar Produtos a partir de uma página específica, inclua
+`--index-sheet N`. As páginas anteriores precisam existir em `trabalho`; isso
+evita consolidar um backup incompleto. O índice corresponde à ordem exibida no
+log, por exemplo `[9/20]`:
+
+```bash
+./run_backup.sh --restore-by AT --index-sheet 9
+```
+
+As opções `--export` e `--audit` não podem ser combinadas entre si, nem com
+`--restore-by` ou `--index-sheet`. `--export` também não pode ser combinado
+com `--no-export`.
 
 ### 4. Configurar o Compartilhamento de Rede (`fstab`)
 
@@ -105,12 +183,12 @@ Para que o servidor tenha acesso permanente à pasta de rede, edite o arquivo `/
 
 ### 5. Configurar a Automação (`cron`)
 
-1.  **Permita a execução sem senha (Sudoers):**
-    Execute `sudo visudo` e adicione a linha abaixo no final, usando o caminho absoluto para o script:
+1.  **Permita os comandos de sincronização sem senha (Sudoers):**
+    Execute `sudo visudo` e permita os binários utilizados pelo script:
     ```
-    # Permite que o usuário 'desenvolvedor' execute o script de backup sem senha
-    desenvolvedor ALL=(ALL) NOPASSWD: /home/desenvolvedor/Backup-Tiny/run_backup.sh
+    desenvolvedor ALL=(root) NOPASSWD: /usr/bin/rsync, /usr/bin/find, /usr/bin/mkdir, /usr/bin/mv
     ```
+    Ajuste o usuário e valide essa permissão conforme a política do servidor.
 
 2.  **Agende a tarefa no Cron:**
     Execute `crontab -e` e adicione a linha abaixo para rodar o script todos os dias às 6h e 18h, salvando a saída em um arquivo de log.
@@ -122,35 +200,10 @@ Para que o servidor tenha acesso permanente à pasta de rede, edite o arquivo `/
 
 ### 6. Modo do navegador
 
-Por compatibilidade com o fluxo original validado manualmente, o navegador abre
-**visível** por padrão (`BACKUP_TINY_HEADLESS=false`). Em um servidor sem
-interface gráfica, o `run_backup.sh` mantém esse modo usando um display virtual
-e exige que o pacote `xvfb` — que fornece o comando `xvfb-run` — esteja
-instalado:
-
-```bash
-sudo apt-get update && sudo apt-get install -y xvfb
-```
-
-Como alternativa, o Chromium pode rodar sem janela. Defina a variável no
-ambiente que inicia o backup. Para um processo já cadastrado no PM2:
-
-```bash
-BACKUP_TINY_HEADLESS=true pm2 restart backup-tiny --update-env
-pm2 save
-```
-
-Para um agendamento no `cron`, coloque a variável antes do comando do backup:
-
-```cron
-0 6,18 * * * BACKUP_TINY_HEADLESS=true /caminho/absoluto/run_backup.sh >> /caminho/absoluto/backup.log 2>&1
-```
-
-Para voltar ao modo visível no PM2, reinicie com
-`BACKUP_TINY_HEADLESS=false pm2 restart backup-tiny --update-env` e execute
-`pm2 save`. No cron, remova a atribuição ou use
-`BACKUP_TINY_HEADLESS=false`. O log registra o modo escolhido; a variável não
-contém credenciais.
+O Chromium sempre é iniciado em modo **headless**. Essa configuração não
+depende de `DISPLAY`, Xvfb nem da variável `BACKUP_TINY_HEADLESS`, sendo
+adequada ao servidor sem interface gráfica. A inicialização também usa
+`--disable-gpu` para evitar dependência de aceleração gráfica.
 
 ---
 
@@ -181,13 +234,16 @@ Backups/
 │   ├── 01.08.2025/
 │   └── ...
 ├── 01.09.2025/
-│   ├── Backup 1 (MANHÃ)/
+│   ├── Auditoria de Produtos Manhã.xlsx
+│   ├── Backup 1 (MANHÃ) [JP]/
 │   │   ├── Produtos/
 │   │   │   ├── Planilha Consolidada/
 │   │   │   └── Planilhas Individuais/
 │   │   └── Composição/
 │   │       ├── ...
-│   └── Backup 2 (TARDE)/
+│   ├── Backup 1 (MANHÃ) [LT]/
+│   │   └── Produtos/
+│   └── Backup 2 (TARDE) [JP]/
 │       ├── ...
 └── ... (outros dias do mês corrente)
 ```

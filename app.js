@@ -6,7 +6,7 @@ const path = require('path');
 const xlsx = require('xlsx');
 
 // --- CONFIGURAÇÕES ---
-const CREDS_FILE = 'creds.json';
+const ENV_FILE = path.resolve(__dirname, '.env');
 const LOGIN_URL = 'https://erp.tiny.com.br/login/';
 
 // "PRODUTOS_URL" e "COMPOSICAO_URL" podem mudar dependendo da empresa, leve isso em consideração!
@@ -240,25 +240,204 @@ async function unirPlanilhas(prefixo, arquivoSaida) { /* ...código igual ao ant
 /**
  * Cria a estrutura de pastas e move os arquivos do dia para o backup final.
  */
-async function organizarBackupDoDia() {
+function criarNomeDoPeriodoDoBackup(data = new Date(), nomeDoBackup = null, empresa = null) {
+    const periodo = data.getHours() < 12 ? "Backup 1 (MANHÃ)" : "Backup 2 (TARDE)";
+    if (empresa) return `${periodo} [${empresa}]`;
+    return nomeDoBackup ? `${periodo} - ${nomeDoBackup}` : periodo;
+}
+
+function obterEmpresasDeAuditoria(env = process.env) {
+    const empresas = (env.AUDITORIA || env.EMPRESAS || '')
+        .split(',')
+        .map(empresa => empresa.trim().toUpperCase())
+        .filter(Boolean);
+    if (empresas.length === 0) {
+        throw new Error('Defina AUDITORIA ou EMPRESAS no arquivo ".env" para gerar a auditoria.');
+    }
+    return [...new Set(empresas)];
+}
+
+const CABECALHOS_DE_AUDITORIA = ['Tipo do achado', 'Empresa', 'SKU original', 'SKU normalizado', 'ID do produto', 'Nome', 'Estoque', 'Arquivo de origem', 'Aba de origem', 'Linha de origem', 'Detalhe / evidência'];
+const ALIASES_DE_COLUNAS = {
+    id: ['id', 'id produto', 'codigo', 'codigo produto'],
+    sku: ['sku', 'codigo (sku)', 'codigo sku', 'referencia'],
+    nome: ['nome', 'nome produto', 'descricao', 'produto'],
+    estoque: ['estoque', 'saldo', 'saldo estoque', 'quantidade estoque'],
+};
+
+function textoDaAuditoria(valor) {
+    return valor === null || valor === undefined || String(valor).trim() === '' ? null : String(valor).trim();
+}
+
+function normalizarCabecalho(valor) {
+    return String(valor).trim().toLocaleLowerCase('pt-BR').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ');
+}
+
+function normalizarSku(valor) {
+    return textoDaAuditoria(valor)?.toLocaleUpperCase('pt-BR') || null;
+}
+
+function normalizarNome(valor) {
+    return textoDaAuditoria(valor)?.replace(/\s+/g, ' ').toLocaleUpperCase('pt-BR') || null;
+}
+
+function converterEstoque(valor) {
+    if (typeof valor === 'number') return Number.isFinite(valor) ? valor : null;
+    const texto = textoDaAuditoria(valor);
+    if (!texto) return null;
+    const compacto = texto.replace(/\s/g, '');
+    const normalizado = compacto.includes(',') ? compacto.replace(/\./g, '').replace(',', '.') : compacto;
+    const numero = Number(normalizado);
+    return Number.isFinite(numero) ? numero : null;
+}
+
+function localizarColunasDeAuditoria(cabecalho) {
+    const disponiveis = new Map(cabecalho.map((valor, indice) => [normalizarCabecalho(valor), indice]));
+    const colunas = {};
+    for (const [campo, aliases] of Object.entries(ALIASES_DE_COLUNAS)) {
+        const indice = aliases.map(alias => disponiveis.get(alias)).find(Number.isInteger);
+        if (!Number.isInteger(indice)) {
+            throw new Error(`Não foi possível mapear a coluna "${campo}". Cabeçalhos encontrados: ${cabecalho.join(', ')}.`);
+        }
+        colunas[campo] = indice;
+    }
+    return colunas;
+}
+
+function agruparPorSku(linhas) {
+    const grupos = new Map();
+    for (const linha of linhas) {
+        if (!linha.skuNormalizado) continue;
+        const grupo = grupos.get(linha.skuNormalizado) || [];
+        grupo.push(linha);
+        grupos.set(linha.skuNormalizado, grupo);
+    }
+    return grupos;
+}
+
+function criarAchado(tipo, empresa, linhas, detalhe, linhasRelacionadas = []) {
+    return { tipo, empresa, linhas, detalhe, linhasRelacionadas };
+}
+
+function linhasDoAchado(achados) {
+    return achados.flatMap(achado => achado.linhas.map(linha => [
+        achado.tipo, achado.empresa, linha.sku, linha.skuNormalizado, linha.id, linha.nome,
+        linha.estoque, linha.arquivo, linha.aba, linha.numeroDaLinha,
+        `${achado.detalhe}${achado.linhasRelacionadas.length ? ` Referência: ${achado.linhasRelacionadas.map(item => `${item.id || 'sem ID'}@${item.numeroDaLinha}`).join(', ')}` : ''}`,
+    ]));
+}
+
+function adicionarAbaDeAuditoria(workbook, nome, achados) {
+    const linhas = linhasDoAchado(achados);
+    const aba = xlsx.utils.aoa_to_sheet([CABECALHOS_DE_AUDITORIA, ...linhas]);
+    aba['!autofilter'] = { ref: `A1:K${Math.max(1, linhas.length + 1)}` };
+    aba['!cols'] = CABECALHOS_DE_AUDITORIA.map(cabecalho => ({ wch: Math.max(14, cabecalho.length + 2) }));
+    xlsx.utils.book_append_sheet(workbook, aba, nome);
+}
+
+async function gerarAuditoriaDeProdutos({ backupDir = BACKUP_DIR, empresas, empresaMaster = 'JP', data = new Date() } = {}) {
+    if (!Array.isArray(empresas) || empresas.length === 0 || !empresas.includes(empresaMaster)) {
+        throw new Error('A empresa master deve constar na lista de empresas da auditoria.');
+    }
+    const dataHoje = `${String(data.getDate()).padStart(2, '0')}.${String(data.getMonth() + 1).padStart(2, '0')}.${data.getFullYear()}`;
+    const periodo = criarNomeDoPeriodoDoBackup(data);
+    const pastaDoDia = path.join(backupDir, dataHoje);
+    const linhasPorEmpresa = Object.fromEntries(empresas.map(empresa => [empresa, []]));
+
+    for (const empresa of empresas) {
+        const arquivo = path.join(pastaDoDia, `${periodo} [${empresa}]`, 'Produtos', 'Planilha Consolidada', 'Produtos Geral (Backup).xlsx');
+        try { await fs.access(arquivo); } catch (error) {
+            if (error.code === 'ENOENT') throw new Error(`A planilha consolidada de Produtos da empresa ${empresa} não foi encontrada em "${arquivo}".`);
+            throw error;
+        }
+        const workbook = xlsx.readFile(arquivo);
+        const aba = workbook.SheetNames[0];
+        if (!aba) throw new Error(`A planilha consolidada de Produtos da empresa ${empresa} não possui abas.`);
+        const linhas = xlsx.utils.sheet_to_json(workbook.Sheets[aba], { header: 1, defval: null });
+        const colunas = localizarColunasDeAuditoria(linhas[0] || []);
+        linhas.slice(1).forEach((linha, indice) => {
+            if (!linha.some(valor => textoDaAuditoria(valor) !== null)) return;
+            linhasPorEmpresa[empresa].push({
+                empresa, arquivo, aba, numeroDaLinha: indice + 2,
+                id: textoDaAuditoria(linha[colunas.id]), sku: textoDaAuditoria(linha[colunas.sku]),
+                skuNormalizado: normalizarSku(linha[colunas.sku]), nome: textoDaAuditoria(linha[colunas.nome]),
+                nomeNormalizado: normalizarNome(linha[colunas.nome]), estoque: converterEstoque(linha[colunas.estoque]),
+            });
+        });
+    }
+
+    const indices = Object.fromEntries(empresas.map(empresa => [empresa, agruparPorSku(linhasPorEmpresa[empresa])]));
+    const achados = [];
+    for (const empresa of empresas) {
+        for (const linha of linhasPorEmpresa[empresa]) {
+            if (!linha.sku) achados.push(criarAchado('SEM_SKU', empresa, [linha], 'SKU vazio; não participa de cruzamento.'));
+            if (!linha.nome) achados.push(criarAchado('SEM_NOME', empresa, [linha], 'Nome vazio.'));
+            if (linha.estoque !== null && linha.estoque < 0) achados.push(criarAchado('ESTOQUE_NEGATIVO', empresa, [linha], 'Estoque numérico negativo.'));
+        }
+        for (const [sku, linhas] of indices[empresa]) {
+            if (linhas.length > 1) achados.push(criarAchado(empresa === empresaMaster ? 'SKU_DUPLICADO_NA_MASTER' : 'SKU_DUPLICADO_NA_MESMA_EMPRESA', empresa, linhas, `SKU ${sku} ocorre ${linhas.length} vezes.`));
+        }
+    }
+    const satelites = empresas.filter(empresa => empresa !== empresaMaster);
+    for (const [sku, linhasDaMaster] of indices[empresaMaster]) {
+        if (linhasDaMaster.length !== 1) continue;
+        for (const satelite of satelites) {
+            const linhasDaSatelite = indices[satelite].get(sku) || [];
+            if (linhasDaSatelite.length === 0) achados.push(criarAchado(`SKU_AUSENTE_EM_${satelite}`, empresaMaster, linhasDaMaster, `SKU único da ${empresaMaster} ausente em ${satelite}.`));
+            else if (linhasDaSatelite.length === 1 && linhasDaMaster[0].nomeNormalizado !== linhasDaSatelite[0].nomeNormalizado) achados.push(criarAchado('NOME_DIVERGENTE', satelite, linhasDaSatelite, `Nome diverge da ${empresaMaster}.`, linhasDaMaster));
+        }
+    }
+    for (const satelite of satelites) {
+        for (const [sku, linhas] of indices[satelite]) {
+            if (!indices[empresaMaster].has(sku)) achados.push(criarAchado(`SKU_EXTRA_EM_${satelite}`, satelite, linhas, `SKU ausente da ${empresaMaster}.`));
+        }
+    }
+
+    const nomeDoArquivo = `Auditoria de Produtos ${data.getHours() < 12 ? 'Manhã' : 'Tarde'}.xlsx`;
+    const arquivoDeSaida = path.join(pastaDoDia, nomeDoArquivo);
+    const relatorio = xlsx.utils.book_new();
+    const contagens = achados.reduce((acumulado, achado) => ({ ...acumulado, [achado.tipo]: (acumulado[achado.tipo] || 0) + 1 }), {});
+    const resumo = xlsx.utils.aoa_to_sheet([
+        ['Campo', 'Valor'], ['Data/hora', data.toISOString()], ['Empresa master', empresaMaster],
+        ['Empresas auditadas', empresas.join(', ')], ['Linhas lidas', empresas.map(empresa => `${empresa}: ${linhasPorEmpresa[empresa].length}`).join(' | ')],
+        ['Total de achados', achados.length], ['Observação', 'Relatório de auditoria. Nenhum cadastro foi alterado.'],
+        ...Object.entries(contagens),
+    ]);
+    resumo['!autofilter'] = { ref: `A1:B${7 + Object.keys(contagens).length}` };
+    resumo['!cols'] = [{ wch: 32 }, { wch: 90 }];
+    xlsx.utils.book_append_sheet(relatorio, resumo, 'RESUMO');
+    adicionarAbaDeAuditoria(relatorio, 'SEM_SKU', achados.filter(achado => achado.tipo === 'SEM_SKU'));
+    adicionarAbaDeAuditoria(relatorio, 'SEM_NOME', achados.filter(achado => achado.tipo === 'SEM_NOME'));
+    for (const empresa of empresas) adicionarAbaDeAuditoria(relatorio, `DUPLICADOS_${empresa}`, achados.filter(achado => achado.empresa === empresa && (achado.tipo === 'SKU_DUPLICADO_NA_MASTER' || achado.tipo === 'SKU_DUPLICADO_NA_MESMA_EMPRESA')));
+    for (const satelite of satelites) adicionarAbaDeAuditoria(relatorio, `FALTANDO_${satelite}`, achados.filter(achado => achado.tipo === `SKU_AUSENTE_EM_${satelite}`));
+    for (const satelite of satelites) adicionarAbaDeAuditoria(relatorio, `EXTRA_${satelite}`, achados.filter(achado => achado.tipo === `SKU_EXTRA_EM_${satelite}`));
+    adicionarAbaDeAuditoria(relatorio, 'NOME_DIVERGENTE', achados.filter(achado => achado.tipo === 'NOME_DIVERGENTE'));
+    adicionarAbaDeAuditoria(relatorio, 'ESTOQUE_NEGATIVO', achados.filter(achado => achado.tipo === 'ESTOQUE_NEGATIVO'));
+    xlsx.writeFile(relatorio, arquivoDeSaida);
+    return { arquivo: arquivoDeSaida, empresas: [...empresas], totalDeLinhas: Object.values(linhasPorEmpresa).reduce((total, linhas) => total + linhas.length, 0), totalDeAchados: achados.length };
+}
+
+async function organizarBackupDoDia({ onlyProd = false, nomeDoBackup = null, empresa } = {}) {
     console.log("\nOrganizando backup do dia...");
     const agora = new Date();
     const dataHoje = `${String(agora.getDate()).padStart(2, '0')}.${String(agora.getMonth() + 1).padStart(2, '0')}.${agora.getFullYear()}`;
-    const periodo = agora.getHours() < 12 ? "Backup 1 (MANHÃ)" : "Backup 2 (TARDE)";
+    const pastaDoPeriodo = criarNomeDoPeriodoDoBackup(agora, nomeDoBackup, empresa);
 
-    const destinoProdutosIndividuais = path.join(BACKUP_DIR, dataHoje, periodo, "Produtos", "Planilhas Individuais");
-    const destinoProdutosConsolidada = path.join(BACKUP_DIR, dataHoje, periodo, "Produtos", "Planilha Consolidada");
-    const destinoComposicaoIndividuais = path.join(BACKUP_DIR, dataHoje, periodo, "Composição", "Planilhas Individuais");
-    const destinoComposicaoConsolidada = path.join(BACKUP_DIR, dataHoje, periodo, "Composição", "Planilha Consolidada");
-    const destinoFabricadosIndividuais = path.join(BACKUP_DIR, dataHoje, periodo, "Fabricados", "Planilhas Individuais");
-    const destinoFabricadosConsolidada = path.join(BACKUP_DIR, dataHoje, periodo, "Fabricados", "Planilha Consolidada");
+    const destinoProdutosIndividuais = path.join(BACKUP_DIR, dataHoje, pastaDoPeriodo, "Produtos", "Planilhas Individuais");
+    const destinoProdutosConsolidada = path.join(BACKUP_DIR, dataHoje, pastaDoPeriodo, "Produtos", "Planilha Consolidada");
+    const destinoComposicaoIndividuais = path.join(BACKUP_DIR, dataHoje, pastaDoPeriodo, "Composição", "Planilhas Individuais");
+    const destinoComposicaoConsolidada = path.join(BACKUP_DIR, dataHoje, pastaDoPeriodo, "Composição", "Planilha Consolidada");
+    const destinoFabricadosIndividuais = path.join(BACKUP_DIR, dataHoje, pastaDoPeriodo, "Fabricados", "Planilhas Individuais");
+    const destinoFabricadosConsolidada = path.join(BACKUP_DIR, dataHoje, pastaDoPeriodo, "Fabricados", "Planilha Consolidada");
 
     await fs.mkdir(destinoProdutosIndividuais, { recursive: true });
     await fs.mkdir(destinoProdutosConsolidada, { recursive: true });
-    await fs.mkdir(destinoComposicaoIndividuais, { recursive: true });
-    await fs.mkdir(destinoComposicaoConsolidada, { recursive: true });
-    await fs.mkdir(destinoFabricadosIndividuais, { recursive: true });
-    await fs.mkdir(destinoFabricadosConsolidada, { recursive: true });
+    if (!onlyProd) {
+        await fs.mkdir(destinoComposicaoIndividuais, { recursive: true });
+        await fs.mkdir(destinoComposicaoConsolidada, { recursive: true });
+        await fs.mkdir(destinoFabricadosIndividuais, { recursive: true });
+        await fs.mkdir(destinoFabricadosConsolidada, { recursive: true });
+    }
 
     const arquivos = await fs.readdir(WORK_DIR);
     for (const arquivo of arquivos) {
@@ -328,6 +507,52 @@ async function organizarBackupsAntigos() {
     console.log("Organização de backups antigos concluída.");
 }
 
+function lerOpcoesDeExecucao(args = process.argv.slice(2)) {
+    const opcoes = { onlyProd: false, nomeDoBackup: null, empresa: null, restaurar: false, indexSheet: null, audit: false };
+
+    for (let indice = 0; indice < args.length; indice++) {
+        const arg = args[indice];
+        if (arg === '--only_prod' || arg === '--only-prod') {
+            opcoes.onlyProd = true;
+        } else if (arg === '--audit') {
+            opcoes.audit = true;
+        } else if (arg === '--restore') {
+            opcoes.restaurar = true;
+        } else if (arg === '--index-sheet') {
+            const indexSheet = Number(args[++indice]);
+            if (!Number.isSafeInteger(indexSheet) || indexSheet < 1) {
+                throw new Error('O valor de --index-sheet deve ser um número inteiro maior ou igual a 1.');
+            }
+            opcoes.indexSheet = indexSheet;
+        } else if (arg === '--empresa') {
+            const empresa = args[++indice]?.trim().toUpperCase();
+            if (!empresa || !/^[A-Z0-9_]+$/.test(empresa)) {
+                throw new Error('O valor de --empresa deve conter apenas letras maiúsculas, números ou sublinhados.');
+            }
+            opcoes.empresa = empresa;
+        } else if (arg === '--name') {
+            const nome = args[++indice];
+            if (!nome || /^\s*$/.test(nome) || /[\\/\0-\x1F]/.test(nome) || nome === '.' || nome === '..') {
+                throw new Error('O valor de --name deve ser um nome de pasta não vazio e não pode conter barras.');
+            }
+            opcoes.nomeDoBackup = nome.trim();
+        } else {
+            throw new Error(`Opção não reconhecida: ${arg}. Use --empresa EMPRESA [--only_prod] [--restore] [--index-sheet N].`);
+        }
+    }
+
+    if (!opcoes.audit && !opcoes.empresa) {
+        throw new Error('Informe a empresa com --empresa EMPRESA.');
+    }
+    if (opcoes.audit && (opcoes.empresa || opcoes.onlyProd || opcoes.restaurar || opcoes.indexSheet !== null)) {
+        throw new Error('--audit não pode ser combinado com opções de download.');
+    }
+    if (opcoes.indexSheet !== null && !opcoes.restaurar) {
+        throw new Error('--index-sheet só pode ser usado junto com --restore.');
+    }
+
+    return opcoes;
+}
 
 /**
  * Função principal que orquestra todo o processo.
@@ -335,8 +560,23 @@ async function organizarBackupsAntigos() {
 async function main() {
     let browser;
     try {
-        await limparDiretorioDeTrabalho();
-        const { usuario_tiny, senha_tiny } = await getCredentials();
+        const { onlyProd, nomeDoBackup, empresa, restaurar, indexSheet, audit } = lerOpcoesDeExecucao();
+        if (audit) {
+            process.loadEnvFile(ENV_FILE);
+            const resultado = await gerarAuditoriaDeProdutos({
+                empresas: obterEmpresasDeAuditoria(),
+                empresaMaster: process.env.EMPRESA_MASTER?.trim().toUpperCase(),
+            });
+            console.log(`Auditoria de Produtos criada: ${resultado.arquivo} (${resultado.totalDeLinhas} linhas; ${resultado.totalDeAchados} achados; empresas: ${resultado.empresas.join(', ')}).`);
+            return;
+        }
+        if (restaurar) {
+            console.log(`Retomando backup da empresa ${empresa}${indexSheet ? ` a partir da planilha ${indexSheet}` : ''}.`);
+            await fs.mkdir(WORK_DIR, { recursive: true });
+        } else {
+            await limparDiretorioDeTrabalho();
+        }
+        const { usuario_tiny, senha_tiny } = getCredentials(empresa);
 
         console.log('Iniciando o navegador...');
         browser = await puppeteer.launch({
@@ -384,15 +624,22 @@ async function main() {
         // --- FIM DO LOGIN ---
         await delay(5000); // Espera para garantir que o navegador esteja totalmente pronto com os cookies de autenticação
         // --- ETAPA DE EXTRAÇÃO (DOWNLOAD) ---
-        const produtos = await baixarArquivosDaPagina(page, PRODUTOS_URL, "Produtos");
-        const composicao = await baixarArquivosDaPagina(page, COMPOSICAO_URL, "Composição de Kits");
-        const fabricados = await baixarArquivosDaPagina(
-            page,
-            FABRICADOS_URL,
-            "Fabricados",
-            "composicao_fabricados_kits_",
-            "fabricados_"
-        );
+        const produtos = await baixarArquivosDaPagina(page, PRODUTOS_URL, "Produtos", null, null, { restaurar, indexSheet });
+        let composicao;
+        let fabricados;
+        if (onlyProd) {
+            console.log('\nModo --only_prod ativo: Composição de Kits e Fabricados serão ignorados.');
+        } else {
+            composicao = await baixarArquivosDaPagina(page, COMPOSICAO_URL, "Composição de Kits", null, null, { restaurar });
+            fabricados = await baixarArquivosDaPagina(
+                page,
+                FABRICADOS_URL,
+                "Fabricados",
+                "composicao_fabricados_kits_",
+                "fabricados_",
+                { restaurar }
+            );
+        }
 
         console.log("\nTodos os downloads foram comandados. Aguardando 30 segundos para garantir a finalização...");
         await new Promise(resolve => setTimeout(resolve, 30000));
@@ -400,11 +647,13 @@ async function main() {
         // --- ETAPA DE TRANSFORMAÇÃO (PROCESSAMENTO) ---
         await converterXlsParaXlsx();
         await unirPlanilhas(produtos.prefixo, path.join(WORK_DIR, 'Produtos Geral (Backup).xlsx'), produtos.quantidadeEsperada);
-        await unirPlanilhas(composicao.prefixo, path.join(WORK_DIR, 'Composicao Geral (Backup).xlsx'), composicao.quantidadeEsperada);
-        await unirPlanilhas(fabricados.prefixo, path.join(WORK_DIR, 'Fabricados Geral (Backup).xlsx'), fabricados.quantidadeEsperada);
+        if (!onlyProd) {
+            await unirPlanilhas(composicao.prefixo, path.join(WORK_DIR, 'Composicao Geral (Backup).xlsx'), composicao.quantidadeEsperada);
+            await unirPlanilhas(fabricados.prefixo, path.join(WORK_DIR, 'Fabricados Geral (Backup).xlsx'), fabricados.quantidadeEsperada);
+        }
 
         // --- ETAPA DE CARGA (ORGANIZAÇÃO) ---
-        await organizarBackupDoDia();
+        await organizarBackupDoDia({ onlyProd, nomeDoBackup, empresa });
         await organizarBackupsAntigos(); // <-- CHAMADA DA NOVA FUNÇÃO
 
         console.log('\n✅ Processo de backup e organização concluído com sucesso!');
@@ -438,25 +687,42 @@ async function limparDiretorioDeTrabalho() {
     await fs.rm(WORK_DIR, { recursive: true, force: true }).catch(() => { });
     await fs.mkdir(WORK_DIR, { recursive: true });
 }
-async function getCredentials() {
-    try {
-        await fs.access(CREDS_FILE);
-        const credsData = await fs.readFile(CREDS_FILE, 'utf-8');
-        const creds = JSON.parse(credsData);
-        if (!creds.usuario_tiny || creds.usuario_tiny.includes('adicione') || !creds.senha_tiny || creds.senha_tiny.includes('adicione')) {
-            throw new Error(`Por favor, preencha suas credenciais no arquivo "${CREDS_FILE}".`);
+function getCredentials(empresa, env = process.env) {
+    if (env === process.env) {
+        try {
+            process.loadEnvFile(ENV_FILE);
+        } catch (error) {
+            if (error.code === 'ENOENT') {
+                throw new Error('Arquivo ".env" não encontrado. Copie ".env.example" para ".env", preencha a configuração multiempresa e execute novamente.');
+            }
+            throw error;
         }
-        return creds;
-    } catch (error) {
-        if (error.code === 'ENOENT') {
-            const template = { usuario_tiny: "adicione_seu_usuario_aqui", senha_tiny: "adicione_a_senha_aqui" };
-            await fs.writeFile(CREDS_FILE, JSON.stringify(template, null, 2));
-            throw new Error(`Arquivo "${CREDS_FILE}" foi criado. Por favor, adicione suas credenciais e execute novamente.`);
-        }
-        throw error;
     }
+
+    const empresasConfiguradas = (env.EMPRESAS || '')
+        .split(',')
+        .map(item => item.trim().toUpperCase())
+        .filter(Boolean);
+    if (!empresasConfiguradas.includes(empresa)) {
+        throw new Error(`A empresa "${empresa}" não está configurada em EMPRESAS.`);
+    }
+
+    const usuario_tiny = env[`USUARIO_${empresa}`]?.trim();
+    const multiempresa = env.MULTIEMPRESA?.trim().toLowerCase();
+    if (multiempresa !== 'true' && multiempresa !== 'false') {
+        throw new Error('Defina MULTIEMPRESA como true ou false no arquivo ".env".');
+    }
+    const senha_tiny = multiempresa === 'true'
+        ? env.SENHA_MULTIEMPRESA
+        : env[`SENHA_${empresa}`];
+    if (!usuario_tiny || !senha_tiny) {
+        const senhaEsperada = multiempresa === 'true' ? 'SENHA_MULTIEMPRESA' : `SENHA_${empresa}`;
+        throw new Error(`Preencha USUARIO_${empresa} e ${senhaEsperada} no arquivo ".env".`);
+    }
+
+    return { usuario_tiny, senha_tiny };
 }
-async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, prefixoDestino = null) {
+async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, prefixoDestino = null, { restaurar = false, indexSheet = null } = {}) {
     console.log(`\n--- Iniciando download de: ${tipo} ---`);
     const prefixo = prefixoDestino || prefixoOriginal || (tipo === 'Produtos' ? 'produtos_' : 'composicao_fabricados_kits_');
     const timestampDoLote = criarTimestampDoLote();
@@ -488,9 +754,34 @@ async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, p
         throw new Error(`Nenhum arquivo de ${tipo} encontrado. A consolidação foi cancelada.`);
     }
     console.log(`Encontrados ${numerosDosArquivos.length} arquivos de ${tipo} para baixar.`);
-    for (let i = 0; i < numerosDosArquivos.length; i++) {
-        const numero = numerosDosArquivos[i];
-        console.log(`[${i + 1}/${numerosDosArquivos.length}] Baixando arquivo de ${tipo} nº ${numero}...`);
+    if (indexSheet !== null && indexSheet > numerosDosArquivos.length) {
+        throw new Error(`--index-sheet ${indexSheet} é maior que a quantidade de planilhas de ${tipo} (${numerosDosArquivos.length}).`);
+    }
+
+    const arquivosExistentes = restaurar ? await fs.readdir(WORK_DIR) : [];
+    const paginasExistentes = new Set(arquivosExistentes
+        .filter(arquivo => arquivo.startsWith(prefixo))
+        .map(arquivo => new RegExp(`^${prefixo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*_page_([^.]*)\\.xlsx?$`, 'i').exec(arquivo)?.[1])
+        .filter(Boolean));
+    const indiceInicial = indexSheet || 1;
+    if (restaurar && indiceInicial > 1) {
+        const faltantesAntesDoIndice = numerosDosArquivos
+            .slice(0, indiceInicial - 1)
+            .filter(numero => !paginasExistentes.has(numero));
+        if (faltantesAntesDoIndice.length > 0) {
+            throw new Error(`Não é possível retomar da planilha ${indiceInicial} de ${tipo}: faltam as páginas anteriores ${faltantesAntesDoIndice.join(', ')} no diretório de trabalho.`);
+        }
+    }
+    const itensParaBaixar = numerosDosArquivos
+        .map((numero, indice) => ({ numero, indice: indice + 1 }))
+        .filter(({ numero, indice }) => indice >= indiceInicial && !paginasExistentes.has(numero));
+    if (itensParaBaixar.length === 0) {
+        console.log(`Todas as planilhas selecionadas de ${tipo} já estão no diretório de trabalho.`);
+    }
+
+    for (let i = 0; i < itensParaBaixar.length; i++) {
+        const { numero, indice } = itensParaBaixar[i];
+        console.log(`[${indice}/${numerosDosArquivos.length}] Baixando arquivo de ${tipo} nº ${numero}...`);
         const arquivosAntesDoClique = new Set(await fs.readdir(WORK_DIR));
         await page.evaluate(num => baixarArquivo(num), numero);
         const arquivoBaixado = await aguardarUmDownloadConcluido(
@@ -504,7 +795,7 @@ async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, p
         );
         console.log(`Download confirmado: ${nomeFinal}`);
 
-        if (i < numerosDosArquivos.length - 1) {
+        if (i < itensParaBaixar.length - 1) {
             console.log(`Aguardando ${DOWNLOAD_INTERVAL_MS / 1000}s antes do próximo download de ${tipo}...`);
             await delay(DOWNLOAD_INTERVAL_MS);
         }
@@ -571,6 +862,11 @@ module.exports = {
     listarPlanilhasParaMesclagem,
     classificarEventosDeDownload,
     podeRepetirDownloadSemDuplicar,
+    criarNomeDoPeriodoDoBackup,
+    obterEmpresasDeAuditoria,
+    gerarAuditoriaDeProdutos,
+    lerOpcoesDeExecucao,
+    getCredentials,
 };
 
 // Executa somente quando este arquivo é chamado pelo PM2/Node, nunca ao rodar

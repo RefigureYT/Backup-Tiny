@@ -1,6 +1,6 @@
 node_modules/
+.env
 trabalho/
-creds.json
 erro_screenshot.png
 diagnosticos/
 .run_backup.lock
@@ -8,3 +8,9 @@ Backup/
 backup.log
 exemplo/
 tests/
+
+# USE: ./run_backup.sh
+# OU
+# USE: ./run_backup.sh --only_prod --name [SILVIO]
+ORCHESTRATOR_SYSTEM_PROMPT_V3.md
+app-backup-nao-modifique.js

@@ -4,7 +4,7 @@
   "description": "Script de backup automático do ERP Tiny para garantir a segurança dos dados da Jaú Pesca. Executado em servidor dedicado, realiza duas cópias diárias — manhã e noite — assegurando a recuperação rápida e confiável em caso de falhas ou perda total de informações.",
   "main": "index.js",
   "scripts": {
-    "test": "node tests/download-event-classification.test.js && node tests/download-filenames.test.js && node tests/download-storage-integrity.test.js"
+    "test": "node tests/download-event-classification.test.js && node tests/download-filenames.test.js && node tests/download-storage-integrity.test.js && node tests/audit-report.test.js"
   },
   "repository": {
     "type": "git",
