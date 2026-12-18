@@ -7,6 +7,9 @@ set -e
 NO_EXPORT=false
 EXPORT_ONLY=false
 AUDIT_ONLY=false
+UPDATE_DATABASE=false
+RETRY_FAILS=false
+TIPO_ATUALIZACAO=""
 RESTORE_BY=""
 INDEX_SHEET=""
 while [ "$#" -gt 0 ]; do
@@ -16,6 +19,23 @@ while [ "$#" -gt 0 ]; do
       ;;
     --only-export|--export)
       EXPORT_ONLY=true
+      ;;
+    --retry-fails)
+      RETRY_FAILS=true
+      ;;
+    --update-database)
+      UPDATE_DATABASE=true
+      ;;
+    --kit|--fabricados|--fabricado|--produtos)
+      if [ -n "$TIPO_ATUALIZACAO" ]; then
+        echo "ERRO: escolha apenas uma opção entre --kit, --fabricados e --produtos."
+        exit 2
+      fi
+      UPDATE_DATABASE=true
+      TIPO_ATUALIZACAO="${1#--}"
+      if [ "$TIPO_ATUALIZACAO" = fabricado ]; then
+        TIPO_ATUALIZACAO=fabricados
+      fi
       ;;
     --audit)
       AUDIT_ONLY=true
@@ -39,11 +59,23 @@ while [ "$#" -gt 0 ]; do
     *)
       echo "ERRO: opção não reconhecida: $1"
       echo "Uso: $0 [--audit|--export] [--no-export] [--restore-by EMPRESA [--index-sheet N]]"
+      echo "Uso: $0 [--update-database] [--kit|--fabricados|--produtos]"
+      echo "Uso: $0 --retry-fails"
       exit 2
       ;;
   esac
   shift
 done
+
+if [ "$RETRY_FAILS" = true ] && { [ "$UPDATE_DATABASE" = true ] || [ "$NO_EXPORT" = true ] || [ "$EXPORT_ONLY" = true ] || [ "$AUDIT_ONLY" = true ] || [ -n "$RESTORE_BY" ] || [ -n "$INDEX_SHEET" ]; }; then
+  echo "ERRO: use --retry-fails sem outras opções."
+  exit 2
+fi
+
+if [ "$UPDATE_DATABASE" = true ] && { [ "$NO_EXPORT" = true ] || [ "$EXPORT_ONLY" = true ] || [ "$AUDIT_ONLY" = true ] || [ -n "$RESTORE_BY" ] || [ -n "$INDEX_SHEET" ]; }; then
+  echo "ERRO: a atualização direta não pode ser combinada com --no-export, --export, --audit ou opções de retomada."
+  exit 2
+fi
 
 if [ -n "$INDEX_SHEET" ] && [ -z "$RESTORE_BY" ]; then
   echo "ERRO: --index-sheet só pode ser usado junto com --restore-by EMPRESA."
@@ -70,6 +102,155 @@ fi
 # Node, a sincronização e a importação. Assim dois agendamentos não disputam
 # a pasta "trabalho" nem interrompem evidências de diagnóstico.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
+LOCK_FILE="$SCRIPT_DIR/.run_backup.lock"
+exec 9>"$LOCK_FILE"
+if ! /usr/bin/flock -n 9; then
+  echo "ERRO: já existe uma execução de backup em andamento (lock: $LOCK_FILE)."
+  echo "A nova execução foi cancelada para não disputar a pasta de trabalho."
+  exit 1
+fi
+
+# --- Importação das planilhas consolidadas ---
+IMPORT_IPS=("192.168.15.121")
+CHUNK_SIZE="1000"
+CONTENT_TYPE="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+TIPOS_PLANILHA=(produtos kit fabricados)
+NOMES_PLANILHA=('Produtos Geral (Backup).xlsx' 'Composicao Geral (Backup).xlsx' 'Fabricados Geral (Backup).xlsx')
+PARAMETROS_IMPORTACAO=("chunkSize=${CHUNK_SIZE}" "chunkSize=${CHUNK_SIZE}&tipo=COMPOSICAO" "tipo=FABRICADO")
+
+IMPORTACOES_PENDENTES="$SCRIPT_DIR/.importacoes-pendentes"
+DIRETORIO_TEMPORARIO=""
+LOTE_EM_PREPARACAO=""
+LINK_EM_PREPARACAO=""
+
+limpar_temporarios() {
+    if [ -n "$DIRETORIO_TEMPORARIO" ]; then
+        rm -rf -- "$DIRETORIO_TEMPORARIO"
+    fi
+    if [ -n "$LOTE_EM_PREPARACAO" ] &&
+        [ "$(readlink "$IMPORTACOES_PENDENTES/atual" || true)" != "${LOTE_EM_PREPARACAO##*/}" ]; then
+        rm -rf -- "$LOTE_EM_PREPARACAO"
+    fi
+    if [ -n "$LINK_EM_PREPARACAO" ]; then
+        rm -f -- "$LINK_EM_PREPARACAO"
+    fi
+}
+trap limpar_temporarios EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+enviar_lote() {
+    local lote="$1" ip indice nome planilha parametros resposta status
+    local falhou=false
+    for ip in "${IMPORT_IPS[@]}"; do
+        for indice in "${!NOMES_PLANILHA[@]}"; do
+            nome="${NOMES_PLANILHA[indice]}"
+            parametros="${PARAMETROS_IMPORTACAO[indice]}"
+            if [ "$indice" -eq 0 ] && [ -f "$lote/$ip/Produtos Simples.xlsx" ]; then
+                nome='Produtos Simples.xlsx'
+                parametros+="&tipo=PRODUTOS_SIMPLES"
+            fi
+            planilha="$lote/$ip/$nome"
+            [ -f "$planilha" ] || continue
+            echo "Enviando '$nome' para $ip..."
+            if resposta=$(curl --silent --show-error --connect-timeout 15 --write-out $'\n%{http_code}' \
+                -X POST "http://${ip}:9774/importar-produtos?${parametros}" \
+                -H "Content-Type: ${CONTENT_TYPE}" --data-binary "@$planilha"); then
+                status="${resposta##*$'\n'}"
+                printf '%s\n' "${resposta%$'\n'*}"
+                if [[ "$status" =~ ^2[0-9]{2}$ ]]; then
+                    rm -- "$planilha"
+                    echo "Envio para $ip concluído."
+                    continue
+                fi
+                echo "Resposta HTTP $status de $ip." >&2
+            fi
+            echo "ERRO: envio pendente de '$nome' para $ip." >&2
+            falhou=true
+        done
+    done
+
+    if [ "$falhou" = true ]; then
+        echo "Planilhas pendentes em '$lote'. Use $0 --retry-fails." >&2
+        return 1
+    fi
+    rm -- "$IMPORTACOES_PENDENTES/atual"
+    rm -rf -- "$lote"
+}
+
+preparar_e_enviar_planilhas() {
+    local diretorio="$1" filtro="$2" ip indice planilha nome lote_anterior
+    local -a planilhas=()
+
+    for indice in "${!TIPOS_PLANILHA[@]}"; do
+        if [ "$filtro" != todos ] && [ "$filtro" != "${TIPOS_PLANILHA[indice]}" ]; then
+            continue
+        fi
+        if [ "$UPDATE_DATABASE" = true ]; then
+            planilha="$diretorio/${NOMES_PLANILHA[indice]}"
+            if [ ! -s "$planilha" ]; then
+                echo "ERRO: planilha temporária ausente ou vazia: $planilha." >&2
+                return 1
+            fi
+        else
+            planilha=$(find "$diretorio" -type f -name "${NOMES_PLANILHA[indice]}" -printf '%T@ %p\n' |
+                sort -n | tail -1 | cut -d' ' -f2-)
+            if [ -z "$planilha" ]; then
+                echo "AVISO: planilha '${NOMES_PLANILHA[indice]}' ausente em '$diretorio'. Pulando envio."
+                continue
+            fi
+        fi
+        planilhas[indice]="$planilha"
+    done
+    if [ "${#planilhas[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    mkdir -m 700 -p -- "$IMPORTACOES_PENDENTES"
+    LOTE_EM_PREPARACAO=$(mktemp -d "$IMPORTACOES_PENDENTES/lote.XXXXXXXX")
+    for ip in "${IMPORT_IPS[@]}"; do
+        mkdir -- "$LOTE_EM_PREPARACAO/$ip"
+        for indice in "${!planilhas[@]}"; do
+            nome="${NOMES_PLANILHA[indice]}"
+            if [ "$filtro" = produtos ]; then
+                nome='Produtos Simples.xlsx'
+            fi
+            cp -- "${planilhas[indice]}" "$LOTE_EM_PREPARACAO/$ip/$nome"
+        done
+    done
+
+    # Publica o lote completo antes do primeiro POST. O lock serializa
+    # criação, envio e retomada, e a troca do link é atômica.
+    lote_anterior=$(readlink "$IMPORTACOES_PENDENTES/atual" || true)
+    LINK_EM_PREPARACAO="$LOTE_EM_PREPARACAO.link"
+    ln -s -- "${LOTE_EM_PREPARACAO##*/}" "$LINK_EM_PREPARACAO"
+    mv -Tf -- "$LINK_EM_PREPARACAO" "$IMPORTACOES_PENDENTES/atual"
+    LINK_EM_PREPARACAO=""
+    local lote="$LOTE_EM_PREPARACAO"
+    LOTE_EM_PREPARACAO=""
+    if [[ "$lote_anterior" =~ ^lote\.[[:alnum:]]{8}$ ]]; then
+        echo "Substituindo pendências da importação anterior pelo novo lote."
+        rm -rf -- "$IMPORTACOES_PENDENTES/$lote_anterior"
+    fi
+    enviar_lote "$lote"
+}
+
+if [ "$RETRY_FAILS" = true ]; then
+    if [ ! -L "$IMPORTACOES_PENDENTES/atual" ]; then
+        echo "Nenhum envio pendente para retentar."
+        exit 0
+    fi
+    LOTE_PENDENTE=$(readlink "$IMPORTACOES_PENDENTES/atual")
+    if ! [[ "$LOTE_PENDENTE" =~ ^lote\.[[:alnum:]]{8}$ ]] ||
+        [ ! -d "$IMPORTACOES_PENDENTES/$LOTE_PENDENTE" ]; then
+        echo "ERRO: lote pendente não encontrado em '$IMPORTACOES_PENDENTES'." >&2
+        exit 1
+    fi
+    enviar_lote "$IMPORTACOES_PENDENTES/$LOTE_PENDENTE"
+    echo "Reenvio das planilhas pendentes concluído."
+    exit 0
+fi
+
 ENV_FILE="$SCRIPT_DIR/.env"
 if [ ! -f "$ENV_FILE" ]; then
   echo "ERRO: arquivo .env não encontrado em $SCRIPT_DIR. Copie .env.example para .env e preencha as credenciais."
@@ -140,12 +321,16 @@ empresa_eh_only_product() {
   return 1
 }
 
-LOCK_FILE="$SCRIPT_DIR/.run_backup.lock"
-exec 9>"$LOCK_FILE"
-if ! /usr/bin/flock -n 9; then
-  echo "ERRO: já existe uma execução de backup em andamento (lock: $LOCK_FILE)."
-  echo "A nova execução foi cancelada para não disputar a pasta de trabalho."
-  exit 1
+if [ "$UPDATE_DATABASE" = true ]; then
+    TIPO_ATUALIZACAO="${TIPO_ATUALIZACAO:-todos}"
+    DIRETORIO_TEMPORARIO=$(mktemp -d)
+
+    echo "Atualização direta do banco com a empresa master $EMPRESA_MASTER ($TIPO_ATUALIZACAO)."
+    cd "$SCRIPT_DIR"
+    node app.js --empresa "$EMPRESA_MASTER" --importar-em "$DIRETORIO_TEMPORARIO" "$TIPO_ATUALIZACAO"
+    preparar_e_enviar_planilhas "$DIRETORIO_TEMPORARIO" "$TIPO_ATUALIZACAO"
+    echo "Atualização do banco concluída."
+    exit 0
 fi
 
 # --- Configuração de Caminhos ---
@@ -297,7 +482,7 @@ fi
 
 echo "Organização da rede concluída."
 
-# --- Etapa 4: Enviar somente o backup completo da empresa master ao servidor ---
+# --- Etapa 4: Enviar somente o backup completo da empresa master aos servidores ---
 echo -e "\n>>> ETAPA 4: Localizando backup da empresa master para envio ao servidor\n"
 
 # Formato da pasta do dia: DD.MM.AAAA (ex.: 10.12.2025)
@@ -305,93 +490,9 @@ DATA_HOJE_DIR="$(date +'%d.%m.%Y')"
 BACKUP_HOJE_DIR="${DESTINO_REDE_BASE}/${DATA_HOJE_DIR}"
 DIRETORIO_BACKUP_MASTER="$(find "$BACKUP_HOJE_DIR" -mindepth 1 -maxdepth 1 -type d -name 'Backup *' -print 2>/dev/null | grep -F " [$EMPRESA_MASTER]" | head -n 1)"
 
-# Config do endpoint
-IMPORT_URL_BASE="http://192.168.15.121:9774/importar-produtos"
-CHUNK_SIZE="1000"
-CONTENT_TYPE="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-
 if [ -n "$DIRETORIO_BACKUP_MASTER" ] && [ -d "$DIRETORIO_BACKUP_MASTER" ]; then
     echo "Diretório de backup da empresa master: $DIRETORIO_BACKUP_MASTER"
-    echo
-
-    # =========================================================
-    # 1) PRODUTOS
-    # =========================================================
-    PLANILHA_PRODUTOS=$(find "$DIRETORIO_BACKUP_MASTER" \
-        -type f \
-        -name 'Produtos Geral (Backup).xlsx' \
-        -printf '%T@ %p\n' \
-        | sort -n \
-        | tail -1 \
-        | cut -d' ' -f2-)
-
-    if [ -z "$PLANILHA_PRODUTOS" ]; then
-        echo "AVISO: Nenhuma planilha 'Produtos Geral (Backup).xlsx' encontrada em '$DIRETORIO_BACKUP_MASTER'. Pulando envio de PRODUTOS."
-    else
-        echo "Planilha de PRODUTOS encontrada:"
-        echo "  $PLANILHA_PRODUTOS"
-        echo "Enviando PRODUTOS para o servidor de importação..."
-
-        curl -X POST "${IMPORT_URL_BASE}?chunkSize=${CHUNK_SIZE}" \
-          -H "Content-Type: ${CONTENT_TYPE}" \
-          --data-binary "@${PLANILHA_PRODUTOS}"
-
-        echo "✅ Envio de PRODUTOS concluído."
-        echo
-    fi
-
-    # =========================================================
-    # 2) COMPOSIÇÃO (KITS)
-    # =========================================================
-    PLANILHA_COMPOSICAO=$(find "$DIRETORIO_BACKUP_MASTER" \
-            -type f \
-            -name 'Composicao Geral (Backup).xlsx' \
-            -printf '%T@ %p\n' \
-            | sort -n \
-            | tail -1 \
-            | cut -d' ' -f2-)
-
-    if [ -z "$PLANILHA_COMPOSICAO" ]; then
-        echo "AVISO: Nenhuma planilha 'Composicao Geral (Backup).xlsx' encontrada em '$DIRETORIO_BACKUP_MASTER'. Pulando envio de COMPOSICAO."
-    else
-        echo "Planilha de COMPOSICAO encontrada:"
-        echo "  $PLANILHA_COMPOSICAO"
-        echo "Enviando COMPOSICAO para o servidor de importação..."
-
-        curl -X POST "${IMPORT_URL_BASE}?chunkSize=${CHUNK_SIZE}&tipo=COMPOSICAO" \
-          -H "Content-Type: ${CONTENT_TYPE}" \
-          --data-binary "@${PLANILHA_COMPOSICAO}"
-
-        echo "✅ Envio de COMPOSICAO concluído."
-        echo
-    fi
-
-    # =========================================================
-    # 3) FABRICADOS
-    # =========================================================
-    PLANILHA_FABRICADOS=$(find "$DIRETORIO_BACKUP_MASTER" \
-            -type f \
-            -name 'Fabricados Geral (Backup).xlsx' \
-            -printf '%T@ %p\n' \
-            | sort -n \
-            | tail -1 \
-            | cut -d' ' -f2-)
-
-    if [ -z "$PLANILHA_FABRICADOS" ]; then
-        echo "AVISO: Nenhuma planilha 'Fabricados Geral (Backup).xlsx' encontrada em '$DIRETORIO_BACKUP_MASTER'. Pulando envio de FABRICADOS."
-    else
-        echo "Planilha de FABRICADOS encontrada:"
-        echo "  $PLANILHA_FABRICADOS"
-        echo "Enviando FABRICADOS para o servidor de importação..."
-
-        curl -X POST "${IMPORT_URL_BASE}?tipo=FABRICADO" \
-          -H "Content-Type: ${CONTENT_TYPE}" \
-          --data-binary "@${PLANILHA_FABRICADOS}"
-
-        echo "✅ Envio de FABRICADOS concluído."
-        echo
-    fi
-
+    preparar_e_enviar_planilhas "$DIRETORIO_BACKUP_MASTER" todos
 else
     echo "AVISO: Nenhum backup da empresa master '$EMPRESA_MASTER' foi encontrado em '$BACKUP_HOJE_DIR'. Pulando envio das planilhas."
 fi

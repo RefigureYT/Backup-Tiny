@@ -1,0 +1,8 @@
+{
+  "erro": "Produtos nº 18: download não foi confirmado após 120s. Página faltante; a consolidação foi cancelada sem repetir o clique para evitar duplicidade.",
+  "pagina": {
+    "url": "https://erp.tiny.com.br/exportacao_produtos",
+    "titulo": "ERP da Olist - Exportação de produtos",
+    "readyState": "complete"
+  }
+}

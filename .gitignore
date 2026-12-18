@@ -4,10 +4,12 @@ trabalho/
 erro_screenshot.png
 diagnosticos/
 .run_backup.lock
+/.importacoes-pendentes/
 Backup/
 backup.log
 exemplo/
-tests/
+tests/*
+!tests/login-simultaneo.test.js
 
 # USE: ./run_backup.sh
 # OU

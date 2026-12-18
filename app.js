@@ -24,11 +24,82 @@ const DOWNLOAD_LIST_WAIT_TIMEOUT_MS = 120 * 1000;
 const DOWNLOAD_LIST_MAX_ATTEMPTS = 5;
 const DOWNLOAD_CONFIRM_TIMEOUT_MS = 120 * 1000;
 const DOWNLOAD_POLL_INTERVAL_MS = 500;
+const LOGIN_FIELD_TIMEOUT_MS = 10 * 1000;
+const RECENT_NETWORK_EVENTS_LIMIT = 30;
+const SELECTOR_POLL_TIMEOUT_MS = 5000;
+let sequenciaDeEventoDeRede = 0;
 // O ERP recomenda espaçar a geração dos arquivos. A espera começa somente
 // depois que a página atual foi gravada e renomeada com sucesso.
 const DOWNLOAD_INTERVAL_MS = 20 * 1000;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function urlParaLog(url) {
+    if (/^(data|blob):/i.test(url)) return '<recurso embutido>';
+    try {
+        const parsed = new URL(url);
+        if (parsed.origin === 'null') return '<recurso não HTTP>';
+        return `${parsed.origin}${parsed.pathname}`;
+    } catch (_) {
+        return '<URL indisponível>';
+    }
+}
+
+function registrarEventoLimitado(lista, evento) {
+    lista.push({ sequencia: ++sequenciaDeEventoDeRede, ...evento });
+    if (lista.length > RECENT_NETWORK_EVENTS_LIMIT) lista.splice(0, lista.length - RECENT_NETWORK_EVENTS_LIMIT);
+}
+
+function instalarDiagnosticosDeRede(page) {
+    const eventos = [];
+    page.on('requestfailed', request => registrarEventoLimitado(eventos, {
+        tipo: 'requestfailed', metodo: request.method(), url: urlParaLog(request.url()),
+        erro: request.failure()?.errorText || 'erro desconhecido',
+    }));
+    page.on('response', response => registrarEventoLimitado(eventos, {
+        tipo: 'response', status: response.status(), url: urlParaLog(response.url()),
+    }));
+    return eventos;
+}
+
+function ehFalhaTransitóriaDeRede(evento) {
+    return evento.tipo === 'requestfailed' && /ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT/.test(evento.erro || '');
+}
+
+async function aguardarSeletorOuFalhaDeRede(page, seletor, timeout, eventosDeRede) {
+    const limite = Date.now() + timeout;
+    const sequenciaInicial = eventosDeRede.at(-1)?.sequencia || 0;
+    let ultimoErro;
+    while (Date.now() < limite) {
+        try {
+            return await page.waitForSelector(seletor, { timeout: Math.min(SELECTOR_POLL_TIMEOUT_MS, limite - Date.now()) });
+        } catch (error) {
+            if (error.name !== 'TimeoutError') throw error;
+            ultimoErro = error;
+            const falha = eventosDeRede.find(evento => evento.sequencia > sequenciaInicial && ehFalhaTransitóriaDeRede(evento));
+            if (falha) throw new Error(`Recurso da página falhou com ${falha.erro}; não aguardando seletor indefinidamente.`, { cause: error });
+        }
+    }
+    throw ultimoErro || new Error(`Tempo esgotado aguardando ${seletor}.`);
+}
+
+async function registrarEstadoDaPagina(page, contexto, error, eventosDeRede = []) {
+    let estado = { url: '<indisponível>', titulo: '<indisponível>', readyState: '<indisponível>' };
+    try {
+        estado = await page.evaluate(() => ({
+            url: location.href, titulo: document.title, readyState: document.readyState,
+            temUsername: Boolean(document.querySelector('#username')),
+            temPassword: Boolean(document.querySelector('#password')),
+        }));
+    } catch (erroDeDiagnostico) {
+        estado.erroAoLerDom = erroDeDiagnostico.message;
+    }
+    console.warn(`[diagnóstico] ${contexto}: ${JSON.stringify({
+        url: urlParaLog(estado.url), titulo: String(estado.titulo).slice(0, 160),
+        readyState: estado.readyState, temUsername: estado.temUsername, temPassword: estado.temPassword,
+        erro: error?.message, eventosDeRedeRecentes: eventosDeRede.slice(-8),
+    })}`);
+}
 
 function criarTimestampDoLote(data = new Date()) {
     return [
@@ -145,7 +216,7 @@ async function listarPlanilhasParaMesclagem(workDir, prefixo, quantidadeEsperada
  * O Tiny não informa um nome de arquivo estável. Por isso, cada clique é
  * confirmado no diretório de download antes que o próximo seja permitido.
  */
-async function aguardarUmDownloadConcluido(arquivosAntes, descricao, workDir = WORK_DIR) {
+async function aguardarUmDownloadConcluido(arquivosAntes, descricao, workDir = WORK_DIR, eventosDeDownload = [], indiceInicialDosEventos = 0, eventosDeRede = [], indiceInicialDosEventosDeRede = 0) {
     const inicio = Date.now();
     while (Date.now() - inicio < DOWNLOAD_CONFIRM_TIMEOUT_MS) {
         const novos = await listarDownloadsNovos(arquivosAntes, workDir);
@@ -175,57 +246,45 @@ async function aguardarUmDownloadConcluido(arquivosAntes, descricao, workDir = W
         }
         await delay(DOWNLOAD_POLL_INTERVAL_MS);
     }
-    throw new Error(`${descricao}: download não foi confirmado após ${DOWNLOAD_CONFIRM_TIMEOUT_MS / 1000}s. Página faltante; a consolidação foi cancelada.`);
+    const novos = await listarDownloadsNovos(arquivosAntes, workDir);
+    const eventosDoClique = eventosDeDownload.slice(indiceInicialDosEventos);
+    const classificacao = classificarEventosDeDownload(eventosDoClique);
+    console.error(`[diagnóstico] download não confirmado: ${JSON.stringify({
+        descricao, arquivosNovos: novos, parciais: novos.filter(ehDownloadParcial),
+        eventosCDP: eventosDoClique, classificacao, respostasOuFalhasDaAcao: eventosDeRede.slice(indiceInicialDosEventosDeRede),
+        repeticaoAutomatica: false,
+    })}`);
+    throw new Error(`${descricao}: download não foi confirmado após ${DOWNLOAD_CONFIRM_TIMEOUT_MS / 1000}s. Página faltante; a consolidação foi cancelada sem repetir o clique para evitar duplicidade.`);
 }
 
-function isTransientNavigationError(error) {
-    return [
-        'ERR_NETWORK_CHANGED',
-        'ERR_CONNECTION_RESET',
-        'ERR_CONNECTION_CLOSED',
-        'ERR_CONNECTION_TIMED_OUT',
-        'ERR_TIMED_OUT',
-    ].some(code => error.message?.includes(code));
-}
-
-async function navegarComTentativas(page, url, descricao, options) {
+async function navegarComTentativas(page, url, descricao, options, { seletorEsperado, timeoutSeletor, eventosDeRede = [] } = {}) {
+    let ultimoErro;
     for (let tentativa = 1; tentativa <= NAVIGATION_RETRY_ATTEMPTS; tentativa++) {
         try {
-            return await page.goto(url, options);
+            const resposta = await page.goto(url, options);
+            if (seletorEsperado) await aguardarSeletorOuFalhaDeRede(page, seletorEsperado, timeoutSeletor, eventosDeRede);
+            return resposta;
         } catch (error) {
-            const ultimaTentativa = tentativa === NAVIGATION_RETRY_ATTEMPTS;
-            if (!isTransientNavigationError(error) || ultimaTentativa) throw error;
-
-            console.warn(
-                `Falha temporária de rede ao acessar ${descricao} (${error.message}). ` +
-                `Tentando novamente em ${NAVIGATION_RETRY_DELAY_MS / 1000}s ` +
-                `(${tentativa}/${NAVIGATION_RETRY_ATTEMPTS})...`
-            );
+            ultimoErro = error;
+            await registrarEstadoDaPagina(page, `falha ao acessar ${descricao} (tentativa ${tentativa}/${NAVIGATION_RETRY_ATTEMPTS})`, error, eventosDeRede);
+            if (tentativa === NAVIGATION_RETRY_ATTEMPTS) break;
+            console.warn(`Falha ao acessar ${descricao}; nova navegação em ${NAVIGATION_RETRY_DELAY_MS / 1000}s (${tentativa}/${NAVIGATION_RETRY_ATTEMPTS}).`);
             await delay(NAVIGATION_RETRY_DELAY_MS);
         }
     }
+    throw ultimoErro;
 }
 
-async function aguardarLinksDeDownload(page, seletor, tipo) {
+async function aguardarLinksDeDownload(page, seletor, tipo, url, eventosDeRede = []) {
     for (let tentativa = 1; tentativa <= DOWNLOAD_LIST_MAX_ATTEMPTS; tentativa++) {
         try {
-            await page.waitForSelector(seletor, { timeout: DOWNLOAD_LIST_WAIT_TIMEOUT_MS });
+            await aguardarSeletorOuFalhaDeRede(page, seletor, DOWNLOAD_LIST_WAIT_TIMEOUT_MS, eventosDeRede);
             return true;
         } catch (error) {
-            if (error.name !== 'TimeoutError') throw error;
-
-            if (tentativa === DOWNLOAD_LIST_MAX_ATTEMPTS) {
-                throw new Error(`Os links de download de ${tipo} não carregaram após ${DOWNLOAD_LIST_MAX_ATTEMPTS} tentativas. A consolidação foi cancelada.`);
-            }
-
-            console.log(
-                `Os links de download de ${tipo} não carregaram em 1 minuto. ` +
-                `Recarregando a página (${tentativa}/${DOWNLOAD_LIST_MAX_ATTEMPTS})...`
-            );
-            await navegarComTentativas(page, page.url(), `a exportação de ${tipo}`, {
-                waitUntil: 'domcontentloaded',
-                timeout: 3 * 1000 * 60,
-            });
+            await registrarEstadoDaPagina(page, `links de ${tipo} ausentes (tentativa ${tentativa}/${DOWNLOAD_LIST_MAX_ATTEMPTS})`, error, eventosDeRede);
+            if (tentativa === DOWNLOAD_LIST_MAX_ATTEMPTS) throw new Error(`Os links de download de ${tipo} não carregaram após ${DOWNLOAD_LIST_MAX_ATTEMPTS} tentativas. A consolidação foi cancelada.`);
+            console.log(`Links de download de ${tipo} ausentes; carregando novamente a URL original (${tentativa}/${DOWNLOAD_LIST_MAX_ATTEMPTS})...`);
+            await navegarComTentativas(page, url, `a exportação de ${tipo}`, { waitUntil: 'domcontentloaded', timeout: 3 * 1000 * 60 }, { eventosDeRede });
         }
     }
 }
@@ -518,6 +577,17 @@ function lerOpcoesDeExecucao(args = process.argv.slice(2)) {
             opcoes.audit = true;
         } else if (arg === '--restore') {
             opcoes.restaurar = true;
+        } else if (arg === '--importar-em') {
+            const diretorio = args[++indice];
+            if (!diretorio || !path.isAbsolute(diretorio)) {
+                throw new Error('--importar-em exige o caminho absoluto de um diretório temporário.');
+            }
+            opcoes.importarEm = diretorio;
+            const tipo = args[++indice];
+            if (!['todos', 'kit', 'fabricados', 'produtos'].includes(tipo)) {
+                throw new Error('--importar-em exige um tipo: todos, kit, fabricados ou produtos.');
+            }
+            opcoes.tipoImportacao = tipo;
         } else if (arg === '--index-sheet') {
             const indexSheet = Number(args[++indice]);
             if (!Number.isSafeInteger(indexSheet) || indexSheet < 1) {
@@ -550,8 +620,51 @@ function lerOpcoesDeExecucao(args = process.argv.slice(2)) {
     if (opcoes.indexSheet !== null && !opcoes.restaurar) {
         throw new Error('--index-sheet só pode ser usado junto com --restore.');
     }
+    if (opcoes.importarEm && (opcoes.audit || opcoes.onlyProd || opcoes.restaurar || opcoes.nomeDoBackup)) {
+        throw new Error('--importar-em não pode ser combinado com opções de backup ou auditoria.');
+    }
 
     return opcoes;
+}
+
+const BOTAO_LOGIN_SIMULTANEO = '#bs-modal-ui-popup > div > div > div > div.modal-footer > button.btn.btn-primary';
+
+async function concluirLogin(page, esperaAposNavegacao = 10000) {
+    const entrar = await page.waitForSelector('::-p-text(Entrar)');
+    const controle = new AbortController();
+    const aguardarModal = (timeout, signal) => page.waitForFunction(seletor => {
+        const botao = document.querySelector(seletor);
+        const titulo = botao?.closest('.modal-content')?.querySelector('.modal-title');
+        if (!titulo?.textContent.includes('limite de acessos simultâneos')) return false;
+        return botao.textContent.trim().toLowerCase() === 'login' && !botao.disabled &&
+            botao.checkVisibility({ visibilityProperty: true }) && botao.getClientRects().length > 0 && botao;
+    }, { timeout, signal }, BOTAO_LOGIN_SIMULTANEO);
+
+    let botao;
+    try {
+        // O aviso pode bloquear a primeira navegação ou aparecer na página seguinte.
+        [botao] = await Promise.all([
+            Promise.race([
+                page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000, signal: controle.signal })
+                    .then(() => null),
+                aguardarModal(60000, controle.signal),
+            ]),
+            entrar.click(),
+        ]);
+    } finally {
+        controle.abort();
+    }
+    if (!botao) {
+        try {
+            botao = await aguardarModal(esperaAposNavegacao);
+        } catch (erro) {
+            if (erro instanceof puppeteer.TimeoutError) return;
+            throw erro;
+        }
+    }
+    await botao.click();
+    await page.waitForSelector(BOTAO_LOGIN_SIMULTANEO, { hidden: true, timeout: 30000 });
+    console.log('Login confirmado no aviso de acessos simultâneos.');
 }
 
 /**
@@ -559,8 +672,13 @@ function lerOpcoesDeExecucao(args = process.argv.slice(2)) {
  */
 async function main() {
     let browser;
+    let page;
+    let importarEm;
     try {
-        const { onlyProd, nomeDoBackup, empresa, restaurar, indexSheet, audit } = lerOpcoesDeExecucao();
+        const opcoes = lerOpcoesDeExecucao();
+        const { onlyProd, nomeDoBackup, empresa, restaurar, indexSheet, audit, tipoImportacao } = opcoes;
+        importarEm = opcoes.importarEm;
+        const workDir = importarEm || WORK_DIR;
         if (audit) {
             process.loadEnvFile(ENV_FILE);
             const resultado = await gerarAuditoriaDeProdutos({
@@ -570,7 +688,11 @@ async function main() {
             console.log(`Auditoria de Produtos criada: ${resultado.arquivo} (${resultado.totalDeLinhas} linhas; ${resultado.totalDeAchados} achados; empresas: ${resultado.empresas.join(', ')}).`);
             return;
         }
-        if (restaurar) {
+        if (importarEm) {
+            if ((await fs.readdir(workDir)).length > 0) {
+                throw new Error('O diretório temporário de importação deve estar vazio.');
+            }
+        } else if (restaurar) {
             console.log(`Retomando backup da empresa ${empresa}${indexSheet ? ` a partir da planilha ${indexSheet}` : ''}.`);
             await fs.mkdir(WORK_DIR, { recursive: true });
         } else {
@@ -589,67 +711,81 @@ async function main() {
                 '--disable-gpu'
             ]
         });
-        const page = await browser.newPage();
-
+        page = await browser.newPage();
+        const eventosDeRede = instalarDiagnosticosDeRede(page);
+        const eventosDeDownload = [];
         const client = await page.target().createCDPSession();
-        await client.send('Page.setDownloadBehavior', {
-            behavior: 'allow',
-            downloadPath: WORK_DIR,
+        const browserClient = await browser.target().createCDPSession();
+        const registrarDownload = (tipo, evento) => registrarEventoLimitado(eventosDeDownload, {
+            tipo, guid: evento.guid, estado: evento.state, nomeSugerido: evento.suggestedFilename,
         });
+        client.on('Page.downloadWillBegin', evento => registrarDownload('pageDownloadWillBegin', evento));
+        client.on('Page.downloadProgress', evento => registrarDownload('pageDownloadProgress', evento));
+        browserClient.on('Browser.downloadWillBegin', evento => registrarDownload('downloadWillBegin', evento));
+        browserClient.on('Browser.downloadProgress', evento => registrarDownload('downloadProgress', evento));
+        await browserClient.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: workDir, eventsEnabled: true });
+        try {
+            await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: workDir });
+        } catch (error) {
+            console.warn(`Page.setDownloadBehavior indisponível; Browser.setDownloadBehavior continua ativo: ${error.message}`);
+        }
 
         // --- ETAPA DE LOGIN ---
         console.log(`Navegando para a página de login: ${LOGIN_URL}`);
         await navegarComTentativas(page, LOGIN_URL, 'a página de login', {
-            waitUntil: 'networkidle2',
-            timeout: 60000,
-        });
-        await page.waitForSelector('#username');
-        await page.type('#username', usuario_tiny);
-        // await (await page.waitForSelector('::-p-text(Avançar)')).click();
-        await page.waitForSelector('#password');
-        await page.type('#password', senha_tiny);
-        await (await page.waitForSelector('::-p-text(Entrar)')).click();
-        await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 60000 });
-        console.log('Login realizado com sucesso!');
+            waitUntil: 'domcontentloaded', timeout: 60000,
+        }, { seletorEsperado: '#username', timeoutSeletor: LOGIN_FIELD_TIMEOUT_MS, eventosDeRede });
 
-        await delay(5000); // Espera para garantir que o login seja totalmente processado
-        try {
-            const btnForcar = await page.waitForSelector('#bs-modal-ui-popup .btn-primary', { timeout: 5000 });
-            await btnForcar.click();
-            await page.waitForNavigation({ waitUntil: 'networkidle2' });
-            console.log('Sessão anterior derrubada com sucesso.');
-        } catch (e) {
-            console.log('Nenhuma sessão anterior para derrubar.');
+        // A navegação acima já validou o DOM. Se o campo foi preservado por
+        // uma tentativa anterior/autofill, não digitamos o usuário outra vez.
+        const usuarioAtual = await page.$eval('#username', input => input.value);
+        if (usuarioAtual !== usuario_tiny) {
+            await page.click('#username', { clickCount: 3 });
+            await page.keyboard.press('Backspace');
+            await page.type('#username', usuario_tiny);
         }
+        await page.waitForSelector('#password', { timeout: LOGIN_FIELD_TIMEOUT_MS });
+        const senhaPreenchida = await page.$eval('#password', input => input.value.length > 0);
+        if (!senhaPreenchida) await page.type('#password', senha_tiny);
+        await concluirLogin(page);
+        console.log('Login realizado com sucesso!');
         // --- FIM DO LOGIN ---
         await delay(5000); // Espera para garantir que o navegador esteja totalmente pronto com os cookies de autenticação
         // --- ETAPA DE EXTRAÇÃO (DOWNLOAD) ---
-        const produtos = await baixarArquivosDaPagina(page, PRODUTOS_URL, "Produtos", null, null, { restaurar, indexSheet });
-        let composicao;
-        let fabricados;
-        if (onlyProd) {
-            console.log('\nModo --only_prod ativo: Composição de Kits e Fabricados serão ignorados.');
-        } else {
-            composicao = await baixarArquivosDaPagina(page, COMPOSICAO_URL, "Composição de Kits", null, null, { restaurar });
-            fabricados = await baixarArquivosDaPagina(
-                page,
-                FABRICADOS_URL,
-                "Fabricados",
-                "composicao_fabricados_kits_",
-                "fabricados_",
-                { restaurar }
-            );
+        const downloads = [
+            { tipo: 'produtos', nome: 'Produtos', url: PRODUTOS_URL, saida: 'Produtos Geral (Backup).xlsx', indexSheet },
+            { tipo: 'kit', nome: 'Composição de Kits', url: COMPOSICAO_URL, saida: 'Composicao Geral (Backup).xlsx' },
+            {
+                tipo: 'fabricados', nome: 'Fabricados', url: FABRICADOS_URL, saida: 'Fabricados Geral (Backup).xlsx',
+                prefixoOriginal: 'composicao_fabricados_kits_', prefixoDestino: 'fabricados_',
+            },
+        ];
+        const filtro = tipoImportacao || (onlyProd ? 'produtos' : 'todos');
+        const planilhas = downloads.filter(({ tipo }) => filtro === 'todos' || filtro === tipo);
+        for (const planilha of planilhas) {
+            const { url, nome, prefixoOriginal, prefixoDestino } = planilha;
+            const urlExportacao = new URL(url);
+            if (tipoImportacao === 'produtos') {
+                urlExportacao.searchParams.set('classeProduto', 'S');
+            }
+            planilha.download = await baixarArquivosDaPagina(page, urlExportacao.toString(), nome, prefixoOriginal, prefixoDestino, {
+                workDir, restaurar, indexSheet: planilha.indexSheet, eventosDeDownload, eventosDeRede,
+            });
         }
 
         console.log("\nTodos os downloads foram comandados. Aguardando 30 segundos para garantir a finalização...");
         await new Promise(resolve => setTimeout(resolve, 30000));
 
         // --- ETAPA DE TRANSFORMAÇÃO (PROCESSAMENTO) ---
-        await converterXlsParaXlsx();
-        await unirPlanilhas(produtos.prefixo, path.join(WORK_DIR, 'Produtos Geral (Backup).xlsx'), produtos.quantidadeEsperada);
-        if (!onlyProd) {
-            await unirPlanilhas(composicao.prefixo, path.join(WORK_DIR, 'Composicao Geral (Backup).xlsx'), composicao.quantidadeEsperada);
-            await unirPlanilhas(fabricados.prefixo, path.join(WORK_DIR, 'Fabricados Geral (Backup).xlsx'), fabricados.quantidadeEsperada);
+        await converterXlsParaXlsx(workDir);
+        for (const { tipo, nome, saida, download } of planilhas) {
+            const unidade = tipo === 'produtos' ? 'produtos' : 'registros';
+            const total = await unirPlanilhas(workDir, download.prefixo, path.join(workDir, saida), download.quantidadeEsperada, unidade);
+            console.log(`${nome} — Total de ${unidade}: ${total.toLocaleString('pt-BR')}`);
+        }
+        if (importarEm) {
+            console.log('Planilhas temporárias prontas para importação.');
+            return;
         }
 
         // --- ETAPA DE CARGA (ORGANIZAÇÃO) ---
@@ -662,17 +798,32 @@ async function main() {
         console.error('\n❌ Ocorreu um erro crítico durante a execução:', error);
         if (browser) {
             try {
+                // A aba criada para o fluxo é a fonte correta; browser.pages()
+                // pode listar primeiro uma aba em branco criada pelo Chromium.
                 const pages = await browser.pages();
-                const pageAtiva = pages.find(page => !page.isClosed());
+                const pageAtiva = page && !page.isClosed()
+                    ? page
+                    : pages.find(aba => !aba.isClosed() && aba.url() !== 'about:blank') || pages.find(aba => !aba.isClosed());
                 if (pageAtiva) {
-                    await pageAtiva.screenshot({ path: 'erro_screenshot.png', fullPage: true });
-                    console.log('Um screenshot do erro foi salvo como "erro_screenshot.png"');
+                    const contexto = await pageAtiva.evaluate(() => ({
+                        url: location.href, titulo: document.title, readyState: document.readyState,
+                    })).catch(contextoError => ({ erroAoLerPagina: contextoError.message }));
+                    await fs.writeFile(path.join(importarEm || '.', 'erro_contexto.json'), JSON.stringify({
+                        erro: error.message, pagina: {
+                            ...contexto,
+                            url: urlParaLog(contexto.url),
+                        },
+                    }, null, 2));
+                    await pageAtiva.screenshot({ path: path.join(importarEm || '.', 'erro_screenshot.png'), fullPage: true });
+                    if (!importarEm) {
+                        console.log('Screenshot e contexto seguro do erro salvos em erro_screenshot.png e erro_contexto.json.');
+                    }
                 }
             } catch (screenshotError) {
                 console.warn('Não foi possível salvar o screenshot do erro:', screenshotError.message);
             }
         }
-        process.exit(1);
+        process.exitCode = 1;
     } finally {
         if (browser) {
             await browser.close();
@@ -722,7 +873,7 @@ function getCredentials(empresa, env = process.env) {
 
     return { usuario_tiny, senha_tiny };
 }
-async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, prefixoDestino = null, { restaurar = false, indexSheet = null } = {}) {
+async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, prefixoDestino = null, { workDir, restaurar = false, indexSheet = null, eventosDeDownload = [], eventosDeRede = [] }) {
     console.log(`\n--- Iniciando download de: ${tipo} ---`);
     const prefixo = prefixoDestino || prefixoOriginal || (tipo === 'Produtos' ? 'produtos_' : 'composicao_fabricados_kits_');
     const timestampDoLote = criarTimestampDoLote();
@@ -736,7 +887,7 @@ async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, p
     const seletorProdutos = 'a.download-btn[data-nro]';
     const seletorComposicao = 'a[onclick^="baixarArquivo"]';
     const seletorDownload = tipo === 'Produtos' ? seletorProdutos : seletorComposicao;
-    await aguardarLinksDeDownload(page, seletorDownload, tipo);
+    await aguardarLinksDeDownload(page, seletorDownload, tipo, url, eventosDeRede);
     console.log(`Links de download de ${tipo} renderizados com sucesso.`);
     const isPaginaProdutos = await page.$(seletorProdutos) !== null;
     let numerosDosArquivos;
@@ -758,7 +909,7 @@ async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, p
         throw new Error(`--index-sheet ${indexSheet} é maior que a quantidade de planilhas de ${tipo} (${numerosDosArquivos.length}).`);
     }
 
-    const arquivosExistentes = restaurar ? await fs.readdir(WORK_DIR) : [];
+    const arquivosExistentes = restaurar ? await fs.readdir(workDir) : [];
     const paginasExistentes = new Set(arquivosExistentes
         .filter(arquivo => arquivo.startsWith(prefixo))
         .map(arquivo => new RegExp(`^${prefixo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*_page_([^.]*)\\.xlsx?$`, 'i').exec(arquivo)?.[1])
@@ -782,16 +933,24 @@ async function baixarArquivosDaPagina(page, url, tipo, prefixoOriginal = null, p
     for (let i = 0; i < itensParaBaixar.length; i++) {
         const { numero, indice } = itensParaBaixar[i];
         console.log(`[${indice}/${numerosDosArquivos.length}] Baixando arquivo de ${tipo} nº ${numero}...`);
-        const arquivosAntesDoClique = new Set(await fs.readdir(WORK_DIR));
-        await page.evaluate(num => baixarArquivo(num), numero);
+        const arquivosAntesDoClique = new Set(await fs.readdir(workDir));
+        const indiceInicialDosEventos = eventosDeDownload.length;
+        const indiceInicialDosEventosDeRede = eventosDeRede.length;
+        const acao = await page.evaluate(num => {
+            if (typeof baixarArquivo !== 'function') return { executada: false, motivo: 'baixarArquivo não está disponível no DOM atual' };
+            const retorno = baixarArquivo(num);
+            return { executada: true, tipoDeRetorno: typeof retorno };
+        }, numero);
+        if (!acao.executada) throw new Error(`${tipo} nº ${numero}: ${acao.motivo}. Backup cancelado.`);
+        console.log(`Ação baixarArquivo(${numero}) executada (retorno: ${acao.tipoDeRetorno}). Aguardando evento CDP e arquivo no disco...`);
         const arquivoBaixado = await aguardarUmDownloadConcluido(
-            arquivosAntesDoClique,
-            `${tipo} nº ${numero}`
+            arquivosAntesDoClique, `${tipo} nº ${numero}`, workDir,
+            eventosDeDownload, indiceInicialDosEventos, eventosDeRede, indiceInicialDosEventosDeRede
         );
         // rename no mesmo diretório é atômico: uma página só é visível com o
         // nome final depois que o download estiver concluído e estabilizado.
         const nomeFinal = await renomearPaginaBaixada(
-            WORK_DIR, arquivoBaixado, prefixo, timestampDoLote, numero
+            workDir, arquivoBaixado, prefixo, timestampDoLote, numero
         );
         console.log(`Download confirmado: ${nomeFinal}`);
 
@@ -815,43 +974,43 @@ async function converterArquivoXlsParaXlsx(workDir, arquivo) {
     await fs.unlink(caminhoXls);
     return path.basename(caminhoXlsx);
 }
-async function converterXlsParaXlsx() {
+async function converterXlsParaXlsx(workDir) {
     console.log('\nConvertendo arquivos .xls para .xlsx...');
-    const arquivos = await fs.readdir(WORK_DIR);
+    const arquivos = await fs.readdir(workDir);
     for (const arquivo of arquivos) {
         if (arquivo.toLowerCase().endsWith('.xls')) {
             console.log(`Convertendo: ${arquivo}`);
-            await converterArquivoXlsParaXlsx(WORK_DIR, arquivo);
+            await converterArquivoXlsParaXlsx(workDir, arquivo);
         }
     }
 }
-async function unirPlanilhas(prefixo, arquivoSaida, quantidadeEsperada) {
+async function unirPlanilhas(workDir, prefixo, arquivoSaida, quantidadeEsperada, unidade = 'registros') {
     console.log(`\nUnificando planilhas com prefixo: "${prefixo}"`);
-    const arquivos = await listarPlanilhasParaMesclagem(WORK_DIR, prefixo, quantidadeEsperada);
-    let dadosUnificados = [];
-    let cabecalhoAdicionado = false;
-    for (const arquivo of arquivos) {
-        const caminhoArquivo = path.join(WORK_DIR, arquivo);
+    const arquivos = await listarPlanilhasParaMesclagem(workDir, prefixo, quantidadeEsperada);
+    const dadosUnificados = [];
+    let total = 0;
+    for (const [indice, arquivo] of arquivos.entries()) {
+        const caminhoArquivo = path.join(workDir, arquivo);
         const workbook = xlsx.readFile(caminhoArquivo);
         const sheetName = workbook.SheetNames[0];
         const dados = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1 });
-        if (dados.length > 0) {
-            if (!cabecalhoAdicionado) {
-                dadosUnificados.push(dados[0]);
-                cabecalhoAdicionado = true;
-            }
-            const linhasDeDados = dados.slice(1).filter(row => row.some(cell => cell !== null && cell !== ''));
-            dadosUnificados.push(...linhasDeDados);
-        }
+        if (dados.length && !dadosUnificados.length) dadosUnificados.push(dados[0]);
+        const linhasDeDados = dados.slice(1).filter(row => row.some(cell => cell !== null && cell !== ''));
+        dadosUnificados.push(...linhasDeDados);
+        total += linhasDeDados.length;
+        console.log(`[${indice + 1}/${arquivos.length}] ${arquivo} — ${unidade} na planilha: ${linhasDeDados.length.toLocaleString('pt-BR')} | Acumulado: ${total.toLocaleString('pt-BR')}`);
     }
     const novoWorkbook = xlsx.utils.book_new();
     const novaSheet = xlsx.utils.aoa_to_sheet(dadosUnificados);
     xlsx.utils.book_append_sheet(novoWorkbook, novaSheet, 'Dados Consolidados');
     await fs.writeFile(arquivoSaida, xlsx.write(novoWorkbook, { type: 'buffer', bookType: 'xlsx' }));
     console.log(`Planilha consolidada salva em: ${arquivoSaida}`);
+    return total;
 }
 
 module.exports = {
+    unirPlanilhas,
+    concluirLogin,
     criarTimestampDoLote,
     ehPlanilha,
     nomeDaPagina,

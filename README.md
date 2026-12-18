@@ -1,5 +1,9 @@
 # Robô de Backup do Tiny ERP para Jaú Pesca
 
+## Contexto para agentes de IA
+
+Antes de iniciar uma tarefa, consulte o [registro de contexto e decisões](docs/how_do/contexto-e-decisoes.md). Atualize esse registro a cada interação com os pedidos, decisões, motivos, datas, exemplos relevantes, ações, evidências e pendências, para preservar a continuidade entre agentes.
+
 ## 📖 Visão Geral
 
 Este projeto consiste em um robô de automação para realizar backups de dados críticos do **Tiny ERP**. O sistema foi desenvolvido para garantir a segurança e a integridade das informações da **Jaú Pesca**, executando cópias de segurança de forma periódica e organizada.
@@ -8,6 +12,12 @@ O robô é composto por dois scripts principais:
 
 1. `app.js`: usa **Puppeteer** para entrar no Tiny ERP, baixar e consolidar Produtos, Composição de Kits e Fabricados.
 2. `run_backup.sh`: orquestra as empresas, gera a auditoria, sincroniza os arquivos com o compartilhamento de rede e arquiva backups antigos.
+
+Ao final, a Etapa 4 envia as planilhas consolidadas da empresa master para
+`192.168.15.121` e depois para `187.41.119.29`, ambos na porta `9774`, no endpoint
+`/importar-produtos`. Para cada servidor, a ordem é Produtos, Composição e
+Fabricados. Os destinos estão na lista `IMPORT_IPS` em `run_backup.sh`.
+Com `--no-export`, essa etapa também é ignorada.
 
 O sistema é projetado para rodar em um servidor Linux dedicado e ser agendado para execução automática, garantindo backups consistentes sem intervenção manual.
 
@@ -147,6 +157,45 @@ log, por exemplo `[9/20]`:
 As opções `--export` e `--audit` não podem ser combinadas entre si, nem com
 `--restore-by` ou `--index-sheet`. `--export` também não pode ser combinado
 com `--no-export`.
+
+### Atualizar o banco sem salvar backup no SRVAD
+
+O modo direto usa somente a conta definida em `EMPRESA_MASTER` (JP na
+configuração da Jaú Pesca). Ele baixa e consolida as planilhas em uma pasta
+temporária local, envia para as duas APIs de importação na ordem configurada
+e limpa a pasta de downloads ao terminar.
+O modo dispensa auditoria, sincronização e arquivamento no SRVAD.
+
+| Comando | O que atualiza |
+| --- | --- |
+| `./run_backup.sh --update-database` | Produtos, composição dos kits e estrutura dos fabricados. |
+| `./run_backup.sh --kit` | Composição dos kits. |
+| `./run_backup.sh --fabricados` | Estrutura dos produtos fabricados. |
+| `./run_backup.sh --produtos` | Insere ou atualiza produtos simples por ID e preserva as demais classes e os registros ausentes da planilha. |
+
+Os seletores também podem ser usados com `--update-database`, um por vez.
+`--fabricado` é um alias de `--fabricados`. O modo direto é incompatível com
+`--no-export`, `--export`, `--audit` e as opções de retomada.
+
+Para usar `--produtos`, publique nos dois servidores a versão do
+`Import-DB-Tiny-To-Postgres` que aceita `tipo=PRODUTOS_SIMPLES`. A API
+confere a coluna Tipo do Produto antes de inserir ou atualizar os registros.
+### Reenviar planilhas pendentes
+
+```bash
+./run_backup.sh --retry-fails
+```
+
+O comando usa as planilhas já consolidadas do último lote de importação,
+tanto no modo direto quanto no backup normal. Cada planilha é registrada
+por destino. Quando a API confirma o envio com HTTP 2xx, a cópia daquele
+destino é removida. Se um envio falhar, o robô tenta os demais e mantém
+as planilhas pendentes em `.importacoes-pendentes/` para reenvio.
+
+O reenvio funciona sem novo download do Tiny e sem acessar o compartilhamento
+do SRVAD. Use a opção sozinha. Quando outro lote chega à etapa de importação,
+ele substitui o anterior. Para recuperar o lote existente, rode
+`--retry-fails` antes de iniciar uma nova importação.
 
 ### 4. Configurar o Compartilhamento de Rede (`fstab`)
 
